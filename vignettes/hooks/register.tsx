@@ -21,6 +21,13 @@ const IMG = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/i
 const MAX_JS_PX = 4_000_000
 const EXT_SIZE = 320
 const MAX_SHOTS = 60
+// bound on nodes visited per MCP output
+const MAX_WALK_NODES = 5000
+// sources kept per SendUserFile call, and entries scanned in its list
+const MAX_SOURCES = 8
+const MAX_SOURCE_SCAN = 64
+// srcs/pics/inputs keep the newest MAX_CACHE entries; an evicted picture is reloaded from its source
+const MAX_CACHE = 60
 
 const shots = atom({ plugin: 'vignettes', key: 'shots' } as const, [])
 const pos = atom({ plugin: 'vignettes', key: 'pos' } as const, 0)
@@ -32,6 +39,8 @@ const pics = new Map<string, Pic | null>()
 const cellCache = new Map<string, { cells: string; columns: number; rows: number }>()
 const inputs = new Map<string, Record<string, unknown>>()
 
+const bound = <K, V>(m: Map<K, V>) => { while (m.size > MAX_CACHE) m.delete(m.keys().next().value as K) }
+
 let cwd = ''
 let isKitty = false
 let maxCols = 40
@@ -39,18 +48,19 @@ let maxRows = 12
 
 // réduit une image venue d'un outil externe en PNG non entrelacé, écrit en base64
 const SCRIPT = `
-in="$1"; size="$2"; t="\${TMPDIR:-/tmp}/vignette-$$"
-if [ "$in" = "-" ]; then base64 -d > "$t.in" 2>/dev/null || exit 3; in="$t.in"; fi
+in="$1"; size="$2"; t="$(mktemp -d "\${TMPDIR:-/tmp}/vignette.XXXXXX")" || exit 3
+trap 'rm -rf "$t"' EXIT; trap 'exit 143' TERM
+if [ "$in" = "-" ]; then base64 -d > "$t/in" 2>/dev/null || exit 3; in="$t/in"; fi
 ok=
-if command -v magick >/dev/null 2>&1; then magick "$in[0]" -auto-orient -thumbnail "\${size}x\${size}" -strip -interlace none "PNG32:$t.png" 2>/dev/null && ok=1; fi
-if [ -z "$ok" ] && command -v convert >/dev/null 2>&1; then convert "$in[0]" -auto-orient -thumbnail "\${size}x\${size}" -strip -interlace none "PNG32:$t.png" 2>/dev/null && ok=1; fi
-if [ -z "$ok" ] && command -v ffmpeg >/dev/null 2>&1; then ffmpeg -v error -y -i "$in" -frames:v 1 -vf "scale=\${size}:\${size}:force_original_aspect_ratio=decrease" "$t.png" 2>/dev/null && ok=1; fi
-if [ -z "$ok" ] && command -v sips >/dev/null 2>&1; then sips -s format png -Z "$size" "$in" --out "$t.png" >/dev/null 2>&1 && ok=1; fi
+if command -v magick >/dev/null 2>&1; then magick "$in[0]" -auto-orient -thumbnail "\${size}x\${size}" -strip -interlace none "PNG32:$t/out.png" 2>/dev/null && ok=1; fi
+if [ -z "$ok" ] && command -v convert >/dev/null 2>&1; then convert "$in[0]" -auto-orient -thumbnail "\${size}x\${size}" -strip -interlace none "PNG32:$t/out.png" 2>/dev/null && ok=1; fi
+if [ -z "$ok" ] && command -v ffmpeg >/dev/null 2>&1; then ffmpeg -v error -y -i "$in" -frames:v 1 -vf "scale=\${size}:\${size}:force_original_aspect_ratio=decrease" "$t/out.png" 2>/dev/null && ok=1; fi
+if [ -z "$ok" ] && command -v sips >/dev/null 2>&1; then sips -s format png -Z "$size" "$in" --out "$t/out.png" >/dev/null 2>&1 && ok=1; fi
 if [ -z "$ok" ] && command -v python3 >/dev/null 2>&1; then python3 -c 'import sys
 from PIL import Image
-im = Image.open(sys.argv[1]); im.thumbnail((int(sys.argv[3]),) * 2); im.convert("RGBA").save(sys.argv[2])' "$in" "$t.png" "$size" 2>/dev/null && ok=1; fi
-[ -n "$ok" ] && base64 < "$t.png" | tr -d '\\n'
-rm -f "$t.png" "$t.in"
+im = Image.open(sys.argv[1]); im.thumbnail((int(sys.argv[3]),) * 2); im.convert("RGBA").save(sys.argv[2])' "$in" "$t/out.png" "$size" 2>/dev/null && ok=1; fi
+[ -n "$ok" ] && base64 < "$t/out.png" | tr -d '\\n'
+rm -rf "$t"
 [ -n "$ok" ]
 `
 
@@ -67,7 +77,9 @@ function pngPixels(b: Uint8Array): number {
   return w * h
 }
 
-const base = (p: string) => p.split('/').pop() || p
+// labels are shown as terminal text: strip C0/C1 control characters (paths and tool names are untrusted)
+const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+const base = (p: string) => clean(p.split('/').pop() || p)
 const abs = (p: string) => (p.startsWith('/') || !cwd ? p : `${cwd}/${p}`)
 
 /** Les images d'un appel d'outil, d'après son entrée et son résultat. */
@@ -75,9 +87,16 @@ function sourcesOf(tool: string, id: string, input: Record<string, unknown> | un
   const out = output as any
   if (tool === 'SendUserFile') {
     const atts: any[] = Array.isArray(out?.attachments) ? out.attachments : []
-    const paths = atts.length
-      ? atts.filter(a => a?.isImage || IMG.test(String(a?.path))).map(a => String(a.path))
-      : (Array.isArray(input?.files) ? (input!.files as unknown[]).map(String) : []).filter(p => IMG.test(p))
+    const fromAtts = atts.length > 0
+    const items: any[] = fromAtts ? atts : Array.isArray(input?.files) ? (input!.files as unknown[]) : []
+    const paths: string[] = []
+    const scan = Math.min(items.length, MAX_SOURCE_SCAN)
+    for (let i = 0; i < scan; i++) {
+      if (paths.length >= MAX_SOURCES) break
+      const x = items[i]
+      const p = String(fromAtts ? x?.path : x)
+      if (fromAtts ? x?.isImage || IMG.test(p) : IMG.test(p)) paths.push(p)
+    }
     return paths.map(p => ({ key: abs(p), label: base(p), path: abs(p) }))
   }
   if (tool === 'Read') {
@@ -88,16 +107,27 @@ function sourcesOf(tool: string, id: string, input: Record<string, unknown> | un
   if (!tool.startsWith('mcp__')) return []
   // captures d'écran et autres images rendues par un serveur MCP
   const found: Src[] = []
+  let visits = 0
   const walk = (v: unknown, depth: number) => {
-    if (!v || typeof v !== 'object' || depth > 4 || found.length >= 4) return
-    if (Array.isArray(v)) return v.forEach(x => walk(x, depth + 1))
+    if (++visits > MAX_WALK_NODES || !v || typeof v !== 'object' || depth > 4 || found.length >= 4) return
+    if (Array.isArray(v)) {
+      for (const x of v) {
+        if (found.length >= 4 || visits > MAX_WALK_NODES) break
+        walk(x, depth + 1)
+      }
+      return
+    }
     const o = v as Record<string, any>
     const data = o.type === 'image' ? (typeof o.data === 'string' ? o.data : o.source?.data) : undefined
     if (typeof data === 'string' && data.length > 100) {
-      found.push({ key: `${id}#${found.length}`, label: tool.replace(/^mcp__/, '').replace(/__/g, ' '), b64: data, mime: o.mimeType ?? o.source?.media_type })
+      found.push({ key: `${id}#${found.length}`, label: clean(tool.replace(/^mcp__/, '').replace(/__/g, ' ')), b64: data, mime: o.mimeType ?? o.source?.media_type })
       return
     }
-    Object.values(o).forEach(x => walk(x, depth + 1))
+    // for-in with an own-key check: a wide object is not materialized before the cap applies
+    for (const k in o) {
+      if (found.length >= 4 || visits > MAX_WALK_NODES) break
+      if (Object.hasOwn(o, k)) walk(o[k], depth + 1)
+    }
   }
   walk(output, 0)
   return found
@@ -138,12 +168,14 @@ async function load($: EngineInterface, src: Src): Promise<Pic | null> {
 
 function ensure($: EngineInterface, src: Src) {
   srcs.set(src.key, src)
+  bound(srcs)
   if (pics.has(src.key) || pending.has(src.key)) return
   pending.add(src.key)
   void load($, src)
     .catch(() => null)
     .then(pic => {
       pics.set(src.key, pic)
+      bound(pics)
       pending.delete(src.key)
       $.ui.invalidate('ui.render')
     })
@@ -190,7 +222,7 @@ async function remember($: EngineInterface, tool: string, found: Src[]) {
   const now = await $.clock.now()
   await update($, shots, prev => {
     const keep = prev.filter(s => !found.some(f => f.key === s.key))
-    return [...keep, ...found.map(f => ({ key: f.key, label: f.label, tool, at: now }))].slice(-MAX_SHOTS)
+    return [...keep, ...found.map(f => ({ key: f.key, label: f.label, tool: clean(tool), at: now }))].slice(-MAX_SHOTS)
   })
   const list = await read($, shots)
   await update($, pos, () => list.length - 1)
@@ -221,8 +253,9 @@ export const register: Register = (on, options) => {
     const found = sourcesOf(e.tool, e.tool_use_id, input, r.result)
     if (found.length) {
       inputs.set(e.tool_use_id, input)
+      bound(inputs)
       found.forEach(src => ensure($, src))
-      void remember($, e.tool, found)
+      void remember($, e.tool, found).catch(() => {}) // a failed state write must not become an unhandled rejection
     }
     return r
   })

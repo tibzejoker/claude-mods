@@ -75,6 +75,8 @@ export function inflate(src: Uint8Array, out: Uint8Array): number {
       cnt = 0
       const len = src[p]! | (src[p + 1]! << 8)
       p += 4
+      // explicit bound; .set would throw RangeError, but the index writes below are silent
+      if (o + len > out.length) throw new Error('deflate overflow')
       out.set(src.subarray(p, p + len), o)
       p += len
       o += len
@@ -108,12 +110,15 @@ export function inflate(src: Uint8Array, out: Uint8Array): number {
 
     for (;;) {
       let sym = decode(lit)
-      if (sym < 256) { out[o++] = sym; continue }
+      // bound inflate output (literal path)
+      if (sym < 256) { if (o >= out.length) throw new Error('deflate overflow'); out[o++] = sym; continue }
       if (sym === 256) break
       sym -= 257
       const len = LBASE[sym]! + bits(LEXT[sym]!)
       const ds = decode(dist)
       const d = DBASE[ds]! + bits(DEXT[ds]!)
+      // bound inflate output (back-reference path)
+      if (o + len > out.length) throw new Error('deflate overflow')
       for (let i = 0; i < len; i++, o++) out[o] = out[o - d]!
     }
   } while (!isFinal)
@@ -129,24 +134,39 @@ export function decodePng(file: Uint8Array): Rgba {
   const SIG = [137, 80, 78, 71, 13, 10, 26, 10]
   if (!SIG.every((v, i) => file[i] === v)) throw new Error('pas un PNG')
   let w = 0, h = 0, depth = 0, ctype = 0, interlace = 0
+  let seenIhdr = false
   let palette: Uint8Array | null = null
   let trns: Uint8Array | null = null
   const idat: Uint8Array[] = []
+  // bound chunk count and compressed size inside the loop (a million empty IDAT views is a memory bomb)
+  let chunks = 0, idatBytes = 0
   for (let i = 8; i < file.length;) {
+    if (++chunks > 65_536) throw new Error('PNG: trop de chunks')
     const len = u32(file, i)
     const type = String.fromCharCode(file[i + 4]!, file[i + 5]!, file[i + 6]!, file[i + 7]!)
     const data = file.subarray(i + 8, i + 8 + len)
     if (type === 'IHDR') {
+      // a second IHDR could swap in huge dimensions
+      if (seenIhdr) throw new Error('IHDR dupliqué')
+      seenIhdr = true
       w = u32(data, 0); h = u32(data, 4); depth = data[8]!; ctype = data[9]!; interlace = data[12]!
     } else if (type === 'PLTE') palette = data
     else if (type === 'tRNS') trns = data
-    else if (type === 'IDAT') idat.push(data)
+    else if (type === 'IDAT') {
+      idatBytes += data.length
+      if (idatBytes > 64 * 1024 * 1024) throw new Error('IDAT trop grand')
+      if (data.length) idat.push(data)
+    }
     else if (type === 'IEND') break
     i += 12 + len
   }
   if (interlace) throw new Error('PNG entrelacé')
   const channels = ({ 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 } as Record<number, number>)[ctype]
   if (!channels || !w || !h) throw new Error('PNG non pris en charge')
+  // only spec depth/colour-type pairs (a bogus depth inflates buffer sizes), and
+  // reject oversize dimensions before any allocation
+  if (!({ 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] } as Record<number, number[]>)[ctype]!.includes(depth)) throw new Error('PNG depth invalide')
+  if (w * h > 4_000_000) throw new Error('PNG trop grand')
 
   const total = idat.reduce((n, c) => n + c.length, 0)
   const z = new Uint8Array(total)
